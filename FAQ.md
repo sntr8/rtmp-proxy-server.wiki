@@ -57,7 +57,7 @@ Depends on server resources:
 
 **Per nginx-rtmp container:**
 - ~100-200 MB RAM
-- CPU: 20-50% of one core (varies with resolution/bitrate)
+- CPU: ~5-10% of one core (passthrough)
 - Bandwidth: ~5 Mbps upload per stream
 
 **Example capacity:**
@@ -65,28 +65,34 @@ Depends on server resources:
 - **16 GB RAM, 8 cores, 500 Mbps:** ~40-50 concurrent streams
 
 **Bottlenecks:**
-1. CPU (FFmpeg encoding/transcoding)
-2. Upload bandwidth
+1. Upload bandwidth
+2. CPU (FFmpeg passthrough and delay processing)
 3. Disk I/O (if using delay/recording)
+4. RAM
 
-### How many channels can I add?
+### How many broadcasts can I add?
 
 **Current limits:**
-- Regular channels: 10 (ports 48001-48010)
-- Proxy channels: 10 (ports 48101-48110)
+- Regular broadcasts: 10 (ports 48001-48010)
+- Proxy broadcasts: 10 (ports 48101-48110)
 
-**To expand:**
+**Channels (platforms) have no limit** - create as many platform destinations as needed.
+
+**To expand broadcasts:**
 1. Add more port ranges in HAProxy configuration
 2. Expose ports in firewall
-3. Add channels to database with new ports
+3. Create broadcasts with new ports
 
-Example extending to 20 regular channels:
+Example extending to 20 regular broadcasts:
 ```haproxy
 # In haproxy.cfg
 EXPOSE 48001-48020
 ```
 
-Then assign ports 48011-48020 to new channels in database.
+Then create broadcasts with ports 48011-48020:
+```bash
+./broadcastmod --create new-show 48011 "New Show"
+```
 
 ### Can I run multiple RTMP Proxy servers?
 
@@ -185,12 +191,6 @@ Runs weekly on Sundays at 2 AM, uses refresh token to get new access token.
 ```bash
 cd tools
 ./channelmod --refresh-tokens <channel_name>
-```
-
-**Monitor expiry:**
-```bash
-docker exec mysql mysql --defaults-extra-file=/creds.cnf -e \
-  "SELECT name, access_token_expires FROM channels"
 ```
 
 ### What happens if a stream goes overtime?
@@ -423,16 +423,116 @@ on_play http://nginx-http/rtmp/auth.php;
 
 ### Can I stream to multiple platforms?
 
-Yes, with FFmpeg multi-output:
+**Yes! Multi-platform simultaneous streaming is built-in.**
 
-Edit `nginx_proxy.conf.template`:
-```nginx
-exec_push /usr/bin/ffmpeg -re -i rtmp://127.0.0.1/${app}/${name}
-          -c copy -f flv rtmp://live.twitch.tv/app/${TWITCH_KEY}
-          -c copy -f flv rtmp://a.rtmp.youtube.com/live2/${YOUTUBE_KEY};
+**Supported platforms:**
+- Twitch (automatic stream key via API or manual)
+- Instagram Live (manual stream key)
+- Facebook Live (manual stream key)
+- YouTube Live (automatic stream key via API or manual)
+
+**How it works:**
+1. Create channels for each platform (reusable destinations)
+2. Create a broadcast (RTMP ingress point)
+3. Link multiple channels to the broadcast
+4. Stream to the broadcast port, outputs to all linked channels
+
+**Example setup:**
+```bash
+cd tools
+
+# Create platform channels
+./channelmod --create my_twitch twitch rtmp://live.twitch.tv/app
+./channelmod --set my_twitch access_token "$TWITCH_ACCESS_TOKEN"
+./channelmod --set my_twitch client_id "$TWITCH_CLIENT_ID"
+./channelmod --set my_twitch refresh_token "$TWITCH_REFRESH_TOKEN"
+
+./channelmod --create my_instagram instagram rtmp://live-upload.instagram.com:80/rtmp
+./channelmod --set my_instagram stream_key "<instagram_key>"
+
+./channelmod --create my_youtube youtube rtmp://a.rtmp.youtube.com/live2
+./channelmod --set my_youtube client_id "$YOUTUBE_CLIENT_ID"
+./channelmod --set my_youtube client_secret "$YOUTUBE_CLIENT_SECRET"
+./channelmod --set my_youtube refresh_token "$YOUTUBE_REFRESH_TOKEN"
+
+# Create broadcast and link all channels
+./broadcastmod --create main-show 48001 "Main Show"
+./broadcastmod --link main-show my_twitch
+./broadcastmod --link main-show my_instagram
+./broadcastmod --link main-show my_youtube
+
+# Start streaming
+./containermod --start --name nginx-rtmp --caster JohnDoe --broadcast main-show --game csgo
 ```
 
-Requires YouTube stream key in database and container environment.
+Now when JohnDoe streams to port 48001, the stream outputs to Twitch, Instagram, and YouTube simultaneously!
+
+See [Configuration Guide](Configuration) for complete platform setup.
+
+## Platform-Specific Questions
+
+### What are the differences between platforms?
+
+| Feature | Twitch | Instagram Live | Facebook Live | YouTube Live |
+|---------|--------|----------------|---------------|--------------|
+| **Stream Key** | Auto-fetch via API or manual | Manual entry | Manual entry | Auto-fetch via API or manual |
+| **API Credentials** | access_token, client_id, refresh_token | N/A | N/A | client_id, client_secret, refresh_token |
+| **Scheduled Streams** | Full support | Full support | Full support | Full support |
+| **Token Refresh** | Automated | N/A | N/A | Fresh token per use |
+| **OBS Requirements** | Any settings | 2s keyframes required | 2s keyframes required | 2-4s keyframes recommended |
+
+### Why did my Instagram stream stop after 10 minutes?
+
+**Fixed in current version!** The issue was missing keepalive pings. Instagram's servers disconnect streams that appear idle/unstable.
+
+**Solution applied:**
+- Added `ping 30s` keepalive signals
+- Added `ping_timeout 30s` for response timeout
+- Added `timeout 60s` for connection timeout
+
+If you're still experiencing this, ensure you've rebuilt the nginx-rtmp image with the latest templates.
+
+### What OBS settings should I use for Instagram/Facebook?
+
+For best compatibility with Instagram and Facebook Live:
+- **Video Codec**: H.264
+- **Keyframe Interval**: 2 seconds (very important!)
+- **Audio Codec**: AAC, 44.1kHz, 128kbps
+- **Rate Control**: CBR
+- **Bitrate**: 3000-4000 kbps
+
+For YouTube, keyframe interval can be 2-4 seconds.
+
+### Can I use scheduled streams with Instagram/Facebook/YouTube?
+
+**Yes! Scheduled streams work with all platforms.**
+
+**Setup:**
+1. Create channel with stream key stored in database:
+```bash
+cd tools
+./channelmod --create my_instagram instagram rtmp://live-upload.instagram.com:80/rtmp
+./channelmod --set my_instagram stream_key "<your_instagram_key>"
+```
+
+2. Create broadcast and link channel:
+```bash
+./broadcastmod --create main-show 48001 "Main Show"
+./broadcastmod --link main-show my_instagram
+```
+
+3. Schedule stream normally:
+```bash
+./streammod --add
+# Select: JohnDoe, main-show, pubg
+```
+
+The stream key is read from the database at container start. No manual `--key` parameter needed.
+
+**API credentials (optional):**
+- **Twitch/YouTube with API**: Stream keys auto-fetched at container start
+- **Twitch/YouTube without API**: Uses stored `stream_key` from database
+- **Instagram/Facebook**: Always uses stored `stream_key` (no API available)
 
 ## Miscellaneous
 
